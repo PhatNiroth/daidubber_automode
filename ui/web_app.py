@@ -13,7 +13,7 @@ from core.config_manager import ConfigManager
 from core.pipeline import DubbingPipeline
 from core.translator import GeminiTranslator
 from utils.logger import logger
-from utils.file_utils import get_video_files, check_video_status
+from utils.file_utils import get_video_files, check_video_status, cleanup_old_temp_jobs
 
 _current_window = None
 
@@ -210,6 +210,12 @@ class BridgeAPI:
         total_videos = len(self._video_files)
         total_pending = len(pending_items)
         out_path = Path(out_dir)
+
+        # Clean stale temporary folders before starting batch run
+        try:
+            cleanup_old_temp_jobs(max_age_hours=1.0)
+        except Exception:
+            pass
 
         def process_item(item):
             if self._pipeline.is_cancelled:

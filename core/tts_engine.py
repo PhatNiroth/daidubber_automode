@@ -1,12 +1,36 @@
 import asyncio
 import os
 import re
+import random
+import threading
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import edge_tts
 from utils.logger import logger
 from utils.file_utils import get_media_duration
 from core.translator import contains_chinese, fallback_translate_text
+
+# Global Semaphore to prevent Microsoft Edge-TTS rate-limiting across concurrent videos
+_global_tts_thread_limiter = threading.Semaphore(3)
+
+def clean_khmer_tts_text(text: str, target_voice: str = "km-KH-PisethNeural") -> str:
+    """
+    Sanitizes Khmer text for Microsoft Azure Edge-TTS:
+    1. Removes foreign Chinese or Thai characters.
+    2. Strips leading and trailing dots, ellipses (... or …), dashes, tildes (~, _, -) that crash Azure Khmer G2P.
+    3. Normalizes repeated dots or ellipses inside text to a single comma pause.
+    4. Strips bracketed annotations.
+    5. Fallbacks safely to polite affirmation if text becomes empty.
+    """
+    clean = text.strip()
+    clean = re.sub(r'[\u4e00-\u9fff\u0e00-\u0e7f\x00-\x1f\x7f-\x9f]', '', clean).strip()
+    clean = re.sub(r'[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]', '', clean).strip()
+    clean = re.sub(r'[\.\…\~—\-_]+$', '', clean).strip()
+    clean = re.sub(r'^[\.\…\~—\-_]+', '', clean).strip()
+    clean = re.sub(r'[\.\…]{2,}', ' ', clean).strip()
+    if not clean:
+        clean = "បាទ" if "Piseth" in target_voice else "ចាស"
+    return clean
 
 KHMER_VOICES = {
     "km-KH-PisethNeural": "សំឡេងប្រុស (Piseth - Male)",
@@ -17,11 +41,11 @@ KHMER_VOICES = {
 class KhmerTTSEngine:
     """Generates high quality Khmer speech with multi-threaded concurrent async synthesis."""
 
-    def __init__(self, voice: str = "km-KH-PisethNeural", speed: str = "+0%", pitch: str = "+0Hz", max_concurrent: int = 4):
+    def __init__(self, voice: str = "km-KH-PisethNeural", speed: str = "+0%", pitch: str = "+0Hz", max_concurrent: int = 2):
         self.voice = voice if voice in KHMER_VOICES else "km-KH-PisethNeural"
         self.speed = speed
         self.pitch = pitch
-        self.max_concurrent = max_concurrent
+        self.max_concurrent = min(max_concurrent, 2)
 
     def set_voice(self, voice: str):
         self.voice = voice
@@ -47,32 +71,17 @@ class KhmerTTSEngine:
         - Male lines are strictly km-KH-PisethNeural.
         - Female lines are strictly km-KH-SreymomNeural.
         - ZERO third-party / robot voice fallbacks (NO gTTS).
-        - Pitch is strictly locked to +0Hz (Microsoft Azure SSML for Khmer rejects non-zero pitch).
+        - Pitch is strictly locked to +0Hz and rate to +0%.
+        - Progressive sanitization and exponential backoff on NoAudioReceived.
         """
         target_voice = voice_name if voice_name in ["km-KH-PisethNeural", "km-KH-SreymomNeural"] else "km-KH-PisethNeural"
-        safe_pitch = "+0Hz"
-
-        # Clean text: remove any non-Khmer foreign characters or control codes
-        clean_text = text.strip()
-        clean_text = re.sub(r'[\u4e00-\u9fff\u0e00-\u0e7f\x00-\x1f\x7f-\x9f]', '', clean_text).strip()
-        if not clean_text:
-            clean_text = "បាទ" if "Piseth" in target_voice else "ចាស"
-
-        # Microsoft Azure Khmer Neural voices strictly require pitch="+0Hz" and rate="+0%".
-        # Any non-zero pitch or rate causes "No audio was received" from the Azure backend.
+        clean_text = clean_khmer_tts_text(text, target_voice)
         safe_pitch = "+0Hz"
         safe_rate = "+0%"
 
         async with sem:
-            # 4 resilient retry attempts strictly using target_voice with +0Hz pitch and +0% rate
-            attempts = [
-                (target_voice, safe_pitch, safe_rate, clean_text),
-                (target_voice, safe_pitch, safe_rate, clean_text),
-                (target_voice, safe_pitch, safe_rate, clean_text),
-                (target_voice, safe_pitch, safe_rate, re.sub(r'[^\u1780-\u17ff\s\.,!?]', '', clean_text).strip() or ("បាទ" if "Piseth" in target_voice else "ចាស"))
-            ]
-
-            for attempt_idx, (v_name, p_val, r_val, txt_to_speak) in enumerate(attempts):
+            # 5 resilient retry attempts with exponential backoff and jitter
+            for attempt_idx in range(5):
                 try:
                     # Clean up any lingering 0-byte or corrupted file
                     if os.path.exists(output_path):
@@ -81,19 +90,28 @@ class KhmerTTSEngine:
                         except Exception:
                             pass
 
+                    # On later attempts, try progressively simplified text
+                    txt_to_speak = clean_text
+                    if attempt_idx >= 3:
+                        # Strip all punctuation and keep pure Khmer letters only
+                        pure_khmer = re.sub(r'[^\u1780-\u17ff\s]', '', clean_text).strip()
+                        txt_to_speak = pure_khmer if len(pure_khmer) >= 2 else ("បាទ" if "Piseth" in target_voice else "ចាស")
+
                     communicate = edge_tts.Communicate(
                         text=txt_to_speak,
-                        voice=v_name,
-                        rate=r_val,
-                        pitch=p_val
+                        voice=target_voice,
+                        rate=safe_rate,
+                        pitch=safe_pitch
                     )
                     await communicate.save(output_path)
                     if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
                         return True
                 except Exception as e:
-                    if attempt_idx == len(attempts) - 1:
-                        logger.error(f"TTS error on [{v_name}] '{txt_to_speak[:25]}...': {e}")
-                    await asyncio.sleep(0.4 * (attempt_idx + 1))
+                    if attempt_idx == 4:
+                        logger.error(f"TTS error on [{target_voice}] '{clean_text[:25]}...': {e}")
+                    else:
+                        backoff = (1.2 * (attempt_idx + 1)) + random.uniform(0.1, 0.4)
+                        await asyncio.sleep(backoff)
 
             return False
 
@@ -139,7 +157,6 @@ class KhmerTTSEngine:
             else:
                 voice_to_use = self.voice
 
-            # Microsoft Azure Khmer Neural voices strictly require pitch="+0Hz" and rate="+0%"
             seg_pitch = "+0Hz"
             seg_rate = "+0%"
 
@@ -147,8 +164,9 @@ class KhmerTTSEngine:
             tasks.append(task)
             indexed_segments.append((seg, audio_file, voice_to_use, seg_pitch, seg_rate))
 
-        # Run all TTS tasks concurrently in parallel!
-        results_flags = await asyncio.gather(*tasks)
+        # Acquire global TTS semaphore to prevent flooding Microsoft Edge-TTS when multi-video is active
+        with _global_tts_thread_limiter:
+            results_flags = await asyncio.gather(*tasks)
 
         final_segments = []
         for (seg, audio_file, voice_used, pitch_used, rate_used), success in zip(indexed_segments, results_flags):
@@ -156,7 +174,7 @@ class KhmerTTSEngine:
                 # Pure Edge-TTS Sequential Recovery (strictly voice_used, pitch=+0Hz, rate=+0%)
                 logger.warning(f"⚠️ កំពុងព្យាយាមបង្កើតសំឡេងឡើងវិញដោយប្រុងប្រយ័ត្នសម្រាប់ប្រយោគ #{seg.get('id')} ({voice_used})...")
                 try:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(1.0)
                     retry_sem = asyncio.Semaphore(1)
                     await self._synthesize_single(
                         text=seg.get("km_text", ""),
@@ -168,6 +186,15 @@ class KhmerTTSEngine:
                     )
                 except Exception as e_rec:
                     logger.error(f"Pure Edge-TTS recovery error for #{seg.get('id')}: {e_rec}")
+
+            # Guaranteed fallback: If an individual sentence failed completely, synthesize polite safe affirmation so the video never breaks
+            if not (os.path.exists(audio_file) and os.path.getsize(audio_file) > 50):
+                try:
+                    fallback_word = "បាទ" if "Piseth" in voice_used else "ចាស"
+                    comm_fb = edge_tts.Communicate(text=fallback_word, voice=voice_used, rate="+0%", pitch="+0Hz")
+                    await comm_fb.save(audio_file)
+                except Exception:
+                    pass
 
             if os.path.exists(audio_file) and os.path.getsize(audio_file) > 50:
                 actual_dur = get_media_duration(audio_file)

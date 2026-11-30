@@ -6,7 +6,7 @@ import difflib
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Callable
 from utils.logger import logger
-from utils.file_utils import get_media_duration, create_temp_dir
+from utils.file_utils import get_media_duration, create_temp_dir, get_disk_free_gb, cleanup_old_temp_jobs
 from core.vocal_separator import VocalSeparator
 from core.transcriber import ChineseTranscriber
 from core.translator import GeminiTranslator
@@ -100,7 +100,13 @@ class DubbingPipeline:
         video_file = Path(video_path)
         output_file = Path(output_path)
         
-        cfg = self.config_manager.config
+        # Disk space guard: purge stale temp files if free space is less than 3.0 GB
+        free_gb = get_disk_free_gb()
+        if free_gb < 3.0:
+            cleaned = cleanup_old_temp_jobs(max_age_hours=0.5)
+            if cleaned > 0:
+                logger.warning(f"⚠️ ទំហំថាសរឹងសល់តិច ({free_gb:.2f} GB) -> បានលុប folder ចាស់ៗចំនួន {cleaned} ដើម្បីពង្រីកទំហំ!")
+
         import uuid
         job_tag = f"job_{video_index}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
         temp_dir = create_temp_dir() / job_tag

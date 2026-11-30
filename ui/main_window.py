@@ -12,7 +12,7 @@ from core.config_manager import ConfigManager
 from core.pipeline import DubbingPipeline, PIPELINE_STAGES
 from core.tts_engine import KHMER_VOICES
 from utils.logger import logger
-from utils.file_utils import get_video_files, check_video_status
+from utils.file_utils import get_video_files, check_video_status, cleanup_old_temp_jobs
 from ui.styles import (
     BG_DARK, CARD_BG, CARD_BORDER, CARD_HOVER, ACCENT_CYAN, ACCENT_BLUE, ACCENT_PINK,
     ACCENT_PURPLE, ACCENT_GREEN, ACCENT_RED, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED,
@@ -672,6 +672,10 @@ class MainWindow(ctk.CTk):
         out_path = Path(out_dir)
 
         logger.info(f"🚀 ចាប់ផ្តើមដំណើរការ Dubbing ចំនួន {total_pending} វីដេអូ...")
+        try:
+            cleanup_old_temp_jobs(max_age_hours=1.0)
+        except Exception:
+            pass
 
         for idx, item in enumerate(pending_items):
             if self.pipeline.is_cancelled:

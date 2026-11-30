@@ -1,5 +1,7 @@
 import os
 import re
+import shutil
+import time
 import subprocess
 import json
 from pathlib import Path
@@ -116,3 +118,40 @@ def create_temp_dir(base_dir: str = None) -> Path:
         base_dir = Path(base_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
     return base_dir
+
+def get_disk_free_gb(path: str = None) -> float:
+    """Returns available disk space in GB on the drive where path is located."""
+    if path is None:
+        path = str(Path(__file__).resolve().parent.parent)
+    try:
+        usage = shutil.disk_usage(path)
+        return usage.free / (1024 ** 3)
+    except Exception:
+        return 999.0
+
+def cleanup_old_temp_jobs(max_age_hours: float = 1.0, base_dir: str = None) -> int:
+    """
+    Purges stale job_* or test_* directories from the temp directory to prevent disk exhaustion.
+    Returns the number of cleaned directories.
+    """
+    temp_root = create_temp_dir(base_dir)
+    now = time.time()
+    max_age_seconds = max_age_hours * 3600
+    cleaned_count = 0
+
+    try:
+        for entry in os.listdir(temp_root):
+            if entry.startswith("job_") or entry.startswith("test_"):
+                entry_path = temp_root / entry
+                if entry_path.is_dir():
+                    try:
+                        mtime = entry_path.stat().st_mtime
+                        if (now - mtime) > max_age_seconds:
+                            shutil.rmtree(entry_path, ignore_errors=True)
+                            cleaned_count += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    return cleaned_count
