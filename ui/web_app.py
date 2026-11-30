@@ -185,9 +185,9 @@ class BridgeAPI:
         pending = [it for it in items if it["status"] == "pending"]
 
         if not pending:
-            logger.info("វីដេអូទាំងអស់នៅក្នុង Folder នេះត្រូវបាន Dubbed រួចរាល់ហើយ!")
+            logger.info("ℹ️ វីដេអូទាំងអស់នៅក្នុង Folder នេះត្រូវបាន Dubbed រួចរាល់ហើយនៅក្នុង Output Folder!")
             stats = self._get_folder_stats(in_dir, out_dir)
-            self._notify_finished(True, "All videos already dubbed", stats)
+            self._notify_finished(False, "ℹ️ វីដេអូទាំងអស់មានក្នុង Output Folder រួចរាល់ហើយ (ពុំមានវីដេអូនៅសល់)", stats)
             return
 
         Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -270,7 +270,9 @@ class BridgeAPI:
         self._is_processing = False
         in_dir = self._config_manager.get("last_input_folder", "")
         stats = self._get_folder_stats(in_dir, out_dir)
-        self._notify_finished(not self._pipeline.is_cancelled, "Completed", stats)
+        has_success = self._completed_videos > 0 and not self._pipeline.is_cancelled
+        msg = "Completed" if has_success else ("ការងារត្រូវបានបញ្ឈប់" if self._pipeline.is_cancelled else "បរាជ័យក្នុងការ Dubbed វីដេអូ")
+        self._notify_finished(has_success, msg, stats)
 
     def _update_aggregate_progress(self, total_pending: int, total_videos: int, max_workers: int):
         active_list = list(self._active_workers.values())

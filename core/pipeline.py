@@ -97,6 +97,7 @@ class DubbingPipeline:
     ) -> bool:
         """Processes a single video through all 7 pipeline stages."""
         self.is_cancelled = False
+        cfg = self.config_manager.config
         video_file = Path(video_path)
         output_file = Path(output_path)
         

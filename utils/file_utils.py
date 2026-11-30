@@ -5,7 +5,7 @@ import time
 import subprocess
 import json
 from pathlib import Path
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict, Any, Optional
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".ts"}
 
@@ -27,10 +27,59 @@ def get_video_files(folder_path: str) -> List[Path]:
     files.sort(key=lambda x: natural_sort_key(x.name))
     return files
 
+KHMER_DIGITS_MAP = str.maketrans('០១២៣៤៥៦៧៨៩', '0123456789')
+
+def extract_episode_number(stem: str) -> Optional[int]:
+    """
+    Extract episode number from filename stem.
+    Supports Arabic numbers (e.g. 29, EP29, ep_29, 029) and Khmer numerals (e.g. ២៩ -> 29, ភាគ២៩ -> 29).
+    """
+    if not stem:
+        return None
+    normalized = stem.translate(KHMER_DIGITS_MAP).strip()
+    # Match patterns like EP29, ep_29, ភាគ29, Episode 29, etc.
+    m = re.search(r'(?:ep|episode|ភាគ|e)[_\s\-\.]*(\d+)', normalized, re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    # Match standalone numbers in stem (e.g. '29', '029', 'video_29')
+    numbers = re.findall(r'\d+', normalized)
+    if numbers:
+        return int(numbers[-1])
+    return None
+
+def is_episode_folder(folder_name: str) -> Optional[int]:
+    """
+    Check if a parent directory name is an episode identifier (e.g. '29', '២៩', 'EP29', 'ភាគ២៩').
+    Avoids matching general directories like 'New folder(6)'.
+    """
+    if not folder_name:
+        return None
+    normalized = folder_name.translate(KHMER_DIGITS_MAP).strip()
+    m = re.match(r'^(?:ep|episode|ភាគ|e)?[_\s\-\.]*(\d+)$', normalized, re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    return None
+
 def get_output_filename(video_file: Path, index: int, pattern: str = "prefix_index", prefix: str = "EP") -> str:
-    """Generate output video filename based on pattern."""
+    """
+    Generate output video filename based on pattern.
+    If pattern is 'prefix_index', intelligently extracts episode number from filename
+    or episode folder (e.g. '29.mp4' or folder '២៩' -> EP029_KH.mp4).
+    Falls back to positional index if no episode number is present.
+    """
     if pattern == "prefix_index":
-        return f"{prefix}{index:03d}_KH.mp4"
+        ep_num = extract_episode_number(video_file.stem)
+        if ep_num is None:
+            ep_num = is_episode_folder(video_file.parent.name)
+        if ep_num is None:
+            ep_num = index
+        return f"{prefix}{ep_num:03d}_KH.mp4"
     else:
         # Keep original stem + _KH
         return f"{video_file.stem}_KH.mp4"
@@ -38,7 +87,14 @@ def get_output_filename(video_file: Path, index: int, pattern: str = "prefix_ind
 def check_video_status(input_files: List[Path], output_folder: str, pattern: str = "prefix_index", prefix: str = "EP") -> Tuple[int, int, List[Dict[str, Any]]]:
     """Check which videos are already dubbed and which are remaining."""
     if not output_folder or not os.path.isdir(output_folder):
-        items = [{"file": f, "status": "pending", "out_name": get_output_filename(f, i+1, pattern, prefix)} for i, f in enumerate(input_files)]
+        seen_names: set = set()
+        items = []
+        for i, f in enumerate(input_files):
+            out_name = get_output_filename(f, i+1, pattern, prefix)
+            if out_name.lower() in seen_names:
+                out_name = f"{prefix}{i+1:03d}_KH.mp4"
+            seen_names.add(out_name.lower())
+            items.append({"file": f, "status": "pending", "out_name": out_name, "index": i + 1})
         return 0, len(input_files), items
 
     out_path = Path(output_folder)
@@ -46,9 +102,14 @@ def check_video_status(input_files: List[Path], output_folder: str, pattern: str
     
     dubbed_count = 0
     items = []
+    seen_names = set()
     
     for i, f in enumerate(input_files):
         out_name = get_output_filename(f, i+1, pattern, prefix)
+        if out_name.lower() in seen_names:
+            out_name = f"{prefix}{i+1:03d}_KH.mp4"
+        seen_names.add(out_name.lower())
+
         is_done = out_name.lower() in out_files
         if is_done:
             dubbed_count += 1

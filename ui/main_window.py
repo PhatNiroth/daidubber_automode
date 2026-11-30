@@ -677,6 +677,7 @@ class MainWindow(ctk.CTk):
         except Exception:
             pass
 
+        completed_count = 0
         for idx, item in enumerate(pending_items):
             if self.pipeline.is_cancelled:
                 break
@@ -701,6 +702,7 @@ class MainWindow(ctk.CTk):
             )
 
             if success:
+                completed_count += 1
                 logger.success(f"Dubbed សម្រេច: {out_name}")
             else:
                 logger.error(f"បរាជ័យក្នុងការ Dubbed: {video_file.name}")
@@ -709,7 +711,7 @@ class MainWindow(ctk.CTk):
             self.after(0, lambda: self._refresh_video_counts(self.input_entry.get().strip(), self.output_entry.get().strip()))
 
         # Finished all
-        self.after(0, self._on_pipeline_finished)
+        self.after(0, lambda: self._on_pipeline_finished(completed_count))
 
     def _update_progress_ui(self, v_idx: int, v_total: int, stage_idx: int, stage_name: str, pct: float, detail: str):
         # Smooth animated interpolation
@@ -718,7 +720,7 @@ class MainWindow(ctk.CTk):
         self.lbl_status_detail.configure(text=detail)
         self.pipeline_widget.set_active_stage(stage_idx)
 
-    def _on_pipeline_finished(self):
+    def _on_pipeline_finished(self, completed_count: int = 1):
         self.is_processing = False
         self.btn_start.configure(state="normal", fg_color=ACCENT_CYAN, text="▶ Start Dubbing (ចាប់ផ្តើម)")
         self.btn_stop.configure(state="disabled")
@@ -733,9 +735,14 @@ class MainWindow(ctk.CTk):
             self.status_dot.set_state("stopped")
             self.lbl_status_detail.configure(text="🛑 ការងារត្រូវបានបញ្ឈប់ដោយអ្នកប្រើប្រាស់។", text_color=ACCENT_RED)
             logger.warning("ការងារត្រូវបានបញ្ឈប់។")
-        else:
+        elif completed_count > 0:
             self.status_dot.set_state("completed")
             self.progress_bar.set_target(1.0)
             self.lbl_status_detail.configure(text="🎉 ដំណើរការ Dubbing វីដេអូទាំងអស់បានជោគជ័យពេញលេញ!", text_color=ACCENT_GREEN)
             logger.success("🎉 បញ្ចប់ការងារ Dubbing ទាំងអស់ដោយជោគជ័យ!")
             messagebox.showinfo("រួចរាល់", "ដំណើរការ Dubbing វីដេអូបានសម្រេចជោគជ័យ!")
+        else:
+            self.status_dot.set_state("stopped")
+            self.lbl_status_detail.configure(text="❌ បរាជ័យក្នុងការ Dubbed វីដេអូ។ សូមពិនិត្យផ្ទាំង Log!", text_color=ACCENT_RED)
+            logger.error("❌ មិនអាចបញ្ចប់ការ Dubbed វីដេអូបានទេ។")
+            messagebox.showerror("បរាជ័យ", "មិនអាច Dubbed វីដេអូបានទេ សូមពិនិត្យមើលផ្ទាំង Log សម្រាប់ព័ត៌មានលម្អិត។")

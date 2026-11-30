@@ -1047,6 +1047,10 @@
           }
           successModal.classList.remove('hidden');
         }
+      } else {
+        if (message) {
+          document.getElementById('lblStatusDetail').textContent = message;
+        }
       }
     };
 

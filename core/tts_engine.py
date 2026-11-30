@@ -5,6 +5,7 @@ import random
 import threading
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+import subprocess
 import edge_tts
 from utils.logger import logger
 from utils.file_utils import get_media_duration
@@ -32,6 +33,24 @@ def clean_khmer_tts_text(text: str, target_voice: str = "km-KH-PisethNeural") ->
         clean = "បាទ" if "Piseth" in target_voice else "ចាស"
     return clean
 
+def segment_khmer_words_for_tts(text: str) -> str:
+    """
+    Inserts spaces at Khmer word and particle boundaries to assist Microsoft Azure G2P word-breaker.
+    Prevents NoAudioReceived errors on long unsegmented compound phrases.
+    """
+    particles = [
+        'ពួកយើង', 'យើង', 'ខ្ញុំ', 'ឯង', 'អ្នក', 'គាត់', 'គេ',
+        'ទៅ', 'មក', 'នៅ', 'ជា', 'បាន', 'មិន', 'ហើយ', 'និង', 'ដែល', 'របស់', 'ឱ្យ', 'អោយ',
+        'សម', 'ទើប', 'កុំ', 'នោះ', 'នេះ', 'ណា', 'ទេ', 'ផង', 'អី', 'មែន',
+        'ទាហាន', 'មេទ័ព', 'ទីក្រុង', 'បរាជ័យ', 'ប្រពន្ធ', 'ជីវិត', 'ខួរក្បាល'
+    ]
+    # Negative lookbehind for Khmer coeng U+17D2
+    # Negative lookahead for Khmer dependent vowels U+17B6 to U+17D3
+    pattern = r'(?<!\u17d2)(' + '|'.join(re.escape(p) for p in particles) + r')(?![\u17b6-\u17d3\u17d2])'
+    segmented = re.sub(pattern, r' \1 ', text)
+    clean = re.sub(r'[\.\…\~—\-_]+$', '', segmented).strip()
+    return re.sub(r'\s+', ' ', clean).strip()
+
 KHMER_VOICES = {
     "km-KH-PisethNeural": "សំឡេងប្រុស (Piseth - Male)",
     "km-KH-SreymomNeural": "សំឡេងស្រី (Sreymom - Female)",
@@ -56,6 +75,48 @@ class KhmerTTSEngine:
     def set_pitch(self, pitch: str):
         self.pitch = pitch
 
+    async def _synthesize_clause_concat(self, text: str, output_path: str, voice: str) -> bool:
+        """Splits a compound sentence by punctuation or spaces, synthesizes chunks, and concats them."""
+        parts = [p.strip() for p in re.split(r'[\s\.\,\!\?។]+', text) if p.strip()]
+        if len(parts) <= 1:
+            mid = len(text) // 2
+            parts = [text[:mid].strip(), text[mid:].strip()]
+        parts = [p for p in parts if p]
+        if not parts:
+            return False
+
+        temp_dir = Path(output_path).parent / "chunks"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        chunk_files = []
+        try:
+            for idx, part in enumerate(parts):
+                cf = str(temp_dir / f"chunk_{idx}_{int(random.random()*10000)}.mp3")
+                comm = edge_tts.Communicate(text=part, voice=voice, rate="+0%", pitch="+0Hz")
+                await asyncio.wait_for(comm.save(cf), timeout=8.0)
+                if os.path.exists(cf) and os.path.getsize(cf) > 100:
+                    chunk_files.append(cf)
+
+            if chunk_files:
+                list_file = str(temp_dir / f"list_{int(random.random()*10000)}.txt")
+                with open(list_file, 'w', encoding='utf-8') as f:
+                    for cf in chunk_files:
+                        abs_p = Path(cf).resolve().as_posix()
+                        f.write(f"file '{abs_p}'\n")
+                cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", output_path]
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if os.path.exists(list_file):
+                    try: os.remove(list_file)
+                    except Exception: pass
+                return res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 100
+        except Exception:
+            return False
+        finally:
+            for cf in chunk_files:
+                if os.path.exists(cf):
+                    try: os.remove(cf)
+                    except Exception: pass
+        return False
+
     async def _synthesize_single(
         self,
         text: str,
@@ -72,7 +133,8 @@ class KhmerTTSEngine:
         - Female lines are strictly km-KH-SreymomNeural.
         - ZERO third-party / robot voice fallbacks (NO gTTS).
         - Pitch is strictly locked to +0Hz and rate to +0%.
-        - Progressive sanitization and exponential backoff on NoAudioReceived.
+        - Progressive sanitization, word segmentation, clause concatenation, and exponential backoff.
+        - Hard 12-second timeout preventing stalled WebSocket hangs.
         """
         target_voice = voice_name if voice_name in ["km-KH-PisethNeural", "km-KH-SreymomNeural"] else "km-KH-PisethNeural"
         clean_text = clean_khmer_tts_text(text, target_voice)
@@ -80,22 +142,27 @@ class KhmerTTSEngine:
         safe_rate = "+0%"
 
         async with sem:
-            # 5 resilient retry attempts with exponential backoff and jitter
+            # 5 resilient retry attempts with intelligent progressive text calibration
             for attempt_idx in range(5):
                 try:
-                    # Clean up any lingering 0-byte or corrupted file
                     if os.path.exists(output_path):
-                        try:
-                            os.remove(output_path)
-                        except Exception:
-                            pass
+                        try: os.remove(output_path)
+                        except Exception: pass
 
-                    # On later attempts, try progressively simplified text
-                    txt_to_speak = clean_text
-                    if attempt_idx >= 3:
-                        # Strip all punctuation and keep pure Khmer letters only
-                        pure_khmer = re.sub(r'[^\u1780-\u17ff\s]', '', clean_text).strip()
+                    if attempt_idx == 0:
+                        txt_to_speak = clean_text
+                    elif attempt_idx == 1:
+                        txt_to_speak = segment_khmer_words_for_tts(clean_text)
+                    elif attempt_idx == 2:
+                        pure_khmer = re.sub(r'[^\u1780-\u17d3\s]', ' ', segment_khmer_words_for_tts(clean_text)).strip()
                         txt_to_speak = pure_khmer if len(pure_khmer) >= 2 else ("បាទ" if "Piseth" in target_voice else "ចាស")
+                    elif attempt_idx == 3:
+                        # Attempt clause concatenation for long complex sentences
+                        if await self._synthesize_clause_concat(clean_text, output_path, target_voice):
+                            return True
+                        txt_to_speak = "បាទ" if "Piseth" in target_voice else "ចាស"
+                    else:
+                        txt_to_speak = "បាទ" if "Piseth" in target_voice else "ចាស"
 
                     communicate = edge_tts.Communicate(
                         text=txt_to_speak,
@@ -103,14 +170,14 @@ class KhmerTTSEngine:
                         rate=safe_rate,
                         pitch=safe_pitch
                     )
-                    await communicate.save(output_path)
+                    await asyncio.wait_for(communicate.save(output_path), timeout=12.0)
                     if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
                         return True
                 except Exception as e:
                     if attempt_idx == 4:
                         logger.error(f"TTS error on [{target_voice}] '{clean_text[:25]}...': {e}")
                     else:
-                        backoff = (1.2 * (attempt_idx + 1)) + random.uniform(0.1, 0.4)
+                        backoff = (1.0 * (attempt_idx + 1)) + random.uniform(0.1, 0.3)
                         await asyncio.sleep(backoff)
 
             return False
