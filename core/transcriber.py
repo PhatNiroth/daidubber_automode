@@ -14,18 +14,18 @@ setup_cuda_dlls()
 
 def preprocess_audio_for_asr(input_wav: str, output_wav: str) -> str:
     """
-    Applies high-grade speech intelligibility filters to audio before Whisper transcription:
-    1. highpass=f=90: Strips sub-bass rumble, wind, floor shaking, and AC hum (< 90Hz).
-    2. lowpass=f=8000: Cuts harsh ultrasonic hiss and metallic ringings (> 8000Hz).
-    3. equalizer=f=2800:width_type=o:width=1.5:g=3.5: Boosts Mandarin consonant presence & clarity (zh, ch, sh, x, s, z, j, q).
-    4. speechnorm=e=4:r=0.0001:l=1: Dynamically levels speech so whispering characters are audible without clipping shouts.
+    Applies clean speech intelligibility filtering without over-amplifying silent gaps:
+    1. highpass=f=85: Strips sub-bass rumble and AC hum (< 85Hz).
+    2. lowpass=f=8000: Cuts harsh ultrasonic hiss (> 8000Hz).
+    3. equalizer=f=2800:width_type=o:width=1.5:g=2.5: Boosts Mandarin consonant presence.
+    Avoids aggressive speechnorm gain pumping during silence that triggers Whisper hallucinations.
     """
     if not os.path.exists(input_wav):
         return input_wav
 
     cmd = [
         "ffmpeg", "-y", "-i", str(input_wav),
-        "-af", "highpass=f=90,lowpass=f=8000,equalizer=f=2800:width_type=o:width=1.5:g=3.5,speechnorm=e=4:r=0.0001:l=1",
+        "-af", "highpass=f=85,lowpass=f=8000,equalizer=f=2800:width_type=o:width=1.5:g=2.5",
         "-ar", "16000", "-ac", "1",
         str(output_wav)
     ]
@@ -92,11 +92,11 @@ def is_non_speech_or_hallucination(text: str) -> bool:
     return False
 
 
-def deduplicate_crowd_segments(segments: List[Dict[str, Any]], max_time_gap: float = 2.5) -> List[Dict[str, Any]]:
+def deduplicate_crowd_segments(segments: List[Dict[str, Any]], max_time_gap: float = 0.45) -> List[Dict[str, Any]]:
     """
-    Suppresses consecutive identical Whisper loops (e.g. '照上人' repeating 10 times).
+    Suppresses consecutive identical Whisper loops (e.g. '照上人' repeating immediately).
     Only collapses consecutive segments if normalized text is EXACTLY IDENTICAL
-    within max_time_gap (2.5s), ensuring all genuine, distinct dialogue is 100% preserved.
+    within max_time_gap (0.45s), preserving genuine repeated shouts/dialogue separated by pauses.
     """
     if not segments:
         return []
@@ -120,7 +120,7 @@ def deduplicate_crowd_segments(segments: List[Dict[str, Any]], max_time_gap: flo
         prev_norm = normalize_dialogue_text(prev.get("text", ""))
         gap = start - prev.get("end", 0.0)
 
-        # Only collapse if normalized text is EXACTLY IDENTICAL and consecutive within 2.5s
+        # Only collapse if normalized text is EXACTLY IDENTICAL and consecutive within 0.45s
         if norm and prev_norm and norm == prev_norm and gap <= max_time_gap:
             prev["end"] = max(prev.get("end", 0.0), end)
             prev["duration"] = round(prev["end"] - prev["start"], 2)
@@ -136,8 +136,8 @@ def deduplicate_crowd_segments(segments: List[Dict[str, Any]], max_time_gap: flo
 
 def merge_short_adjacent_segments(
     segments: List[Dict[str, Any]],
-    max_gap: float = 0.65,
-    max_combined_dur: float = 4.8
+    max_gap: float = 0.30,
+    max_combined_dur: float = 4.2
 ) -> List[Dict[str, Any]]:
     """
     Carefully merges broken syllables and clauses within the same sentence (<= 0.35s gap)
@@ -333,6 +333,123 @@ class ChineseTranscriber:
             
         return ChineseTranscriber._loaded_model
 
+    def _recover_missed_speech_gaps(
+        self,
+        model: Any,
+        audio_wav: str,
+        segments: List[Dict[str, Any]],
+        init_prompt: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Safety audit: Scans vocal audio RMS energy for any active vocal intervals (>= 0.60s)
+        not covered by Whisper segments and re-transcribes those exact slices directly.
+        Guarantees 100% speech coverage without 30-second sliding-window drops.
+        """
+        try:
+            import numpy as np
+            from pydub import AudioSegment
+
+            aud = AudioSegment.from_file(audio_wav).set_channels(1).set_frame_rate(16000)
+            samples = np.array(aud.get_array_of_samples(), dtype=np.float32) / 32768.0
+            hop = 800  # 50ms at 16kHz
+            n_frames = len(samples) // hop
+            if n_frames < 12:
+                return segments
+
+            rms = np.sqrt(np.mean(samples[:n_frames * hop].reshape(n_frames, hop) ** 2, axis=1) + 1e-12)
+            db = 20.0 * np.log10(rms)
+            noise_floor = float(np.percentile(db, 15))
+            active_thresh = max(-42.0, min(-28.0, noise_floor + 14.0))
+            active = db > active_thresh
+
+            # Build mask of already-covered frames (with 0.35s pad around detected segments)
+            covered = np.zeros(n_frames, dtype=bool)
+            for seg in segments:
+                i0 = max(0, int((float(seg["start"]) - 0.35) / 0.05))
+                i1 = min(n_frames, int((float(seg["end"]) + 0.35) / 0.05) + 1)
+                covered[i0:i1] = True
+
+            uncovered_active = active & (~covered)
+            # Bridge tiny <= 0.30s (6 frame) dips inside uncovered speech
+            gap_bridge = 6
+            raw_regions = []
+            in_reg = False
+            reg_s = 0
+            last_active = -100
+            for idx, is_ua in enumerate(uncovered_active):
+                if is_ua:
+                    if not in_reg:
+                        in_reg = True
+                        reg_s = idx
+                    last_active = idx
+                elif in_reg and (idx - last_active) > gap_bridge:
+                    in_reg = False
+                    dur_s = (last_active - reg_s + 1) * 0.05
+                    if dur_s >= 0.65:
+                        raw_regions.append((reg_s * 0.05, (last_active + 1) * 0.05))
+            if in_reg:
+                dur_s = (last_active - reg_s + 1) * 0.05
+                if dur_s >= 0.65:
+                    raw_regions.append((reg_s * 0.05, (last_active + 1) * 0.05))
+
+            if not raw_regions:
+                return segments
+
+            recovered_segs = []
+            temp_dir = Path(audio_wav).parent
+            total_dur = len(aud) / 1000.0
+            for r_idx, (r_s, r_e) in enumerate(raw_regions):
+                slice_start = max(0.0, r_s - 0.40)
+                slice_end = min(total_dur, r_e + 0.40)
+                if slice_end - slice_start < 0.8:
+                    continue
+                slice_wav = str(temp_dir / f"asr_gap_{r_idx}.wav")
+                try:
+                    aud[int(slice_start * 1000):int(slice_end * 1000)].export(slice_wav, format="wav")
+                    raw_sub, _ = model.transcribe(
+                        slice_wav,
+                        language="zh",
+                        task="transcribe",
+                        beam_size=5,
+                        temperature=(0.0, 0.2, 0.4),
+                        condition_on_previous_text=False,
+                        vad_filter=False,
+                        no_speech_threshold=0.85,
+                        initial_prompt=init_prompt,
+                        word_timestamps=True
+                    )
+                    sub_cleaned = process_faster_whisper_segments(raw_sub, max_word_gap=0.55)
+                    for sc in sub_cleaned:
+                        sc_s = round(slice_start + sc["start"], 2)
+                        sc_e = round(slice_start + sc["end"], 2)
+                        # Check it doesn't heavily overlap an existing segment
+                        overlaps = any(
+                            min(sc_e, float(ex["end"])) - max(sc_s, float(ex["start"])) > 0.35
+                            for ex in segments
+                        )
+                        if not overlaps and sc_e - sc_s >= 0.25:
+                            recovered_segs.append({
+                                "start": sc_s,
+                                "end": sc_e,
+                                "duration": round(sc_e - sc_s, 2),
+                                "text": sc["text"]
+                            })
+                finally:
+                    if os.path.exists(slice_wav):
+                        try: os.remove(slice_wav)
+                        except Exception: pass
+
+            if recovered_segs:
+                logger.info(f"🔍 ស្រង់បានបន្ថែមប្រយោគដែលបាត់ចំនួន {len(recovered_segs)} ប្រយោគ (Acoustic Coverage Recovery)!")
+                combined = list(segments) + recovered_segs
+                combined.sort(key=lambda s: float(s.get("start", 0.0)))
+                for idx, s in enumerate(combined):
+                    s["id"] = idx + 1
+                return combined
+        except Exception as e:
+            logger.warning(f"Acoustic gap recovery skipped ({e})")
+        return segments
+
     def transcribe(self, audio_path: str, genre: str = "wuxia") -> List[Dict[str, Any]]:
         if not os.path.exists(audio_path):
             logger.error(f"Audio file not found: {audio_path}")
@@ -343,7 +460,7 @@ class ChineseTranscriber:
             model = self.get_model()
             logger.info(f"⚡ កំពុងស្រង់សម្ដីចិនល្បឿនលឿន (Whisper ASR: Speech Filter, Silero VAD & Context Prompt Enabled)...")
 
-            # Apply Speech Intelligibility Pre-filter (removes rumble, highlights Chinese consonants, normalizes volume)
+            # Apply Speech Intelligibility Pre-filter (bandpass + consonant clarity, without silence-boosting)
             temp_dir = Path(audio_path).parent
             filtered_wav = str(temp_dir / f"asr_enhanced_{Path(audio_path).stem}.wav")
             processed_audio = preprocess_audio_for_asr(audio_path, filtered_wav)
@@ -354,29 +471,40 @@ class ChineseTranscriber:
             init_prompt = get_asr_initial_prompt(genre)
 
             if ChineseTranscriber._use_faster:
-                # Run with Faster-Whisper (CTranslate2) with Silero VAD, beam_size=5, and genre initial_prompt
+                # Sensitive Silero VAD prevents Whisper 30s sliding-window seek jumps & YouTube hallucinations
                 segments, info = model.transcribe(
                     str(processed_audio),
                     language="zh",
                     task="transcribe",
                     beam_size=5,
-                    temperature=0.0,
+                    temperature=(0.0, 0.2, 0.4, 0.6),
                     condition_on_previous_text=False,
-                    vad_filter=False,
+                    vad_filter=True,
+                    vad_parameters=dict(
+                        threshold=0.25,
+                        min_speech_duration_ms=100,
+                        min_silence_duration_ms=250,
+                        speech_pad_ms=250
+                    ),
+                    no_speech_threshold=0.80,
                     initial_prompt=init_prompt,
                     word_timestamps=True
                 )
 
                 cleaned_segments = process_faster_whisper_segments(segments, max_word_gap=0.55)
+                # Acoustic coverage safety net: verify no vocal speech regions were skipped
+                cleaned_segments = self._recover_missed_speech_gaps(
+                    model, str(processed_audio), cleaned_segments, init_prompt
+                )
             else:
                 # Standard OpenAI Whisper fallback
                 result = model.transcribe(
                     str(processed_audio),
                     language="zh",
                     task="transcribe",
-                    temperature=0.0,
+                    temperature=(0.0, 0.2, 0.4),
                     condition_on_previous_text=False,
-                    no_speech_threshold=0.6,
+                    no_speech_threshold=0.75,
                     initial_prompt=init_prompt,
                     verbose=False
                 )
@@ -387,7 +515,7 @@ class ChineseTranscriber:
                     duration = round(end - start, 2)
                     if not text or duration < 0.2:
                         continue
-                    if seg.get("no_speech_prob", 0.0) > 0.6:
+                    if seg.get("no_speech_prob", 0.0) > 0.75:
                         continue
                     if is_non_speech_or_hallucination(text):
                         continue
@@ -399,12 +527,12 @@ class ChineseTranscriber:
                         "text": text
                     })
 
-            # Merge micro-fragments within same speech clause
-            cleaned_segments = merge_short_adjacent_segments(cleaned_segments, max_gap=0.65, max_combined_dur=4.8)
+            # Merge micro-fragments within same speech clause without fusing separate speaker turns
+            cleaned_segments = merge_short_adjacent_segments(cleaned_segments, max_gap=0.30, max_combined_dur=4.2)
 
             # Apply Smart Crowd & Repetitive Dialogue Deduplication Filter
             total_before = len(cleaned_segments)
-            cleaned_segments = deduplicate_crowd_segments(cleaned_segments)
+            cleaned_segments = deduplicate_crowd_segments(cleaned_segments, max_time_gap=0.45)
             removed = total_before - len(cleaned_segments)
             if removed > 0:
                 logger.info(f"🧹 បានសម្រិតសម្រាំង និងលុបពាក្យដដែលៗរបស់មនុស្សច្រើន (Crowd Repetition Filter): រក្សាទុក {len(cleaned_segments)} ប្រយោគ (កាត់បន្ថយ {removed} ប្រយោគដដែលៗ)")

@@ -96,68 +96,34 @@ def fallback_translate_text(text: str, target: str = "km") -> str:
 
 def condense_overlong_khmer(text: str, duration: float = 0.0) -> str:
     """
-    Condenses ONLY dialogue lines that are excessively long relative to their allocated subtitle duration.
-    If the line naturally fits within the duration or if duration >= 2.2s, the text is preserved 100% untouched.
-    Only triggers when duration is short (< 2.2s) AND estimated speech duration exceeds duration by 35%+.
+    Tightens verbose prefixes ONLY when dialogue is excessively long relative to its slot,
+    WITHOUT ever deleting trailing clauses (zero .* truncation so no meaning is cut off).
     """
     if not text or duration <= 0.0 or duration >= 2.2:
         return text
 
-    # Estimate speaking time: Khmer speech is approximately 13 characters per second in Edge-TTS
     clean_chars = len(re.sub(r'[\s\.\,\!\?\-]+', '', text))
     est_duration = clean_chars / 13.0
-
-    # Strict guard: ONLY condense if the speech is truly excessively long (overflows by > 35%)
     if est_duration <= (duration * 1.35):
         return text
 
-    t = text
-    # Targeted punchy cinema condensations for excessively long verbose phrases
-    overlong_replacements = [
-        # Fleeing / running
-        (r'ឆាប់រត់ចេញពី.*', 'ឆាប់រត់ទៅ!'),
-        (r'ឆាប់រត់គេចខ្លួន.*', 'ឆាប់រត់ទៅ!'),
-        (r'ឆាប់រត់ទៅឲ្យលឿន.*', 'ឆាប់រត់ទៅ!'),
-        (r'ឆាប់ដើរចេញពី.*', 'ឆាប់ទៅ!'),
-        # Halting / stopping
-        (r'ឈប់នៅមួយកន្លែង.*', 'ឈប់ភ្លាម!'),
-        (r'ឈប់ធ្វើសកម្មភាព.*', 'ឈប់ភ្លាម!'),
-        (r'ឈប់សិនកុំទាន់.*', 'ឈប់សិន!'),
-        # Authority & Defiance
-        (r'(?:តើ)?ឯងយកសិទ្ធិអីមក.*', 'ឯងអាងអី?!'),
-        (r'តើឯងអាងអី.*', 'ឯងអាងអី?!'),
-        (r'កុំបន្ទោសថា(?:ខ្ញុំ|អញ)គ្មានមេត្តា.*', 'កុំបន្ទោសអញ!'),
-        (r'កុំបន្ទោសអញថា.*', 'កុំបន្ទោសអញ!'),
-        # Situation & Questions
-        (r'(?:តើ)?មានរឿង(?:អ្វី|អី)កើតឡើង.*', 'មានរឿងអី?!'),
-        (r'តើ?(?:អ្នក|ឯង)ចង់យ៉ាងម៉េច.*', 'ចង់យ៉ាងម៉េច?!'),
-        # Distress & Help
-        (r'(?:ជួយជីវិតខ្ញុំផង|មេត្តាជួយជីវិត).*', 'ជួយផង!'),
-        (r'ជួយខ្ញុំផងអ្នកទាំងអស់គ្នា.*', 'ជួយខ្ញុំផង!'),
-        (r'(?:ឆាប់មកជួយ|មកទីនេះជួយ).*(?:ខ្ញុំ|អញ).*', 'ឆាប់មកជួយ!'),
-        # Combat & Command
-        (r'លែង(?:ខ្ញុំ|អញ)ទៅ.*', 'លែងភ្លាម!'),
-        (r'ដោះលែង(?:ខ្ញុំ|អញ).*', 'លែងភ្លាម!'),
-        (r'បិទមាត់(?:របស់)?(?:អ្នក|ឯង).*', 'បិទមាត់!'),
-        (r'ចេញឲ្យឆ្ងាយពី.*', 'ចេញទៅ!'),
-        (r'ចេញពីទីនេះភ្លាម.*', 'ចេញភ្លាម!'),
-        (r'(?:មេត្តា)?លើកលែងជីវិត(?:ឲ្យ)?(?:ខ្ញុំ|អញ)ផង.*', 'លើកលែងជីវិតផង!'),
-        # Attitude & Denial
-        (r'កុំមកធ្វើចរិតបែបនេះ.*', 'កុំមកធ្វើចរិតចឹង!'),
-        (r'កុំមកប្រើល្បិច.*', 'កុំមកប្រើល្បិច!'),
-        (r'ខ្ញុំមិនអាចជួយ.*បានទេ', 'ជួយមិនកើតទេ!'),
-        (r'ខ្ញុំមិនអាចធ្វើបាន.*', 'ធ្វើមិនកើតទេ!'),
-        (r'វាមិនអាចកើតឡើង(?:បាន)?ទេ.*', 'មិនអាចទេ!'),
-        (r'ខ្ញុំមិនបានដឹងរឿង.*', 'ខ្ញុំមិនដឹងទេ!'),
-        (r'(?:តើ)?(?:អ្នក|ឯង)ជា(?:មនុស្សប្រភេទណា|អ្នកណា).*', 'ឯងជាអ្នកណា?!'),
-        # Apology & Submission
-        (r'ខ្ញុំសុំទោសចំពោះរឿង.*', 'ខ្ញុំសុំទោស!'),
-        (r'លើកលែងទោសឲ្យខ្ញុំផង.*', 'លើកលែងឲ្យខ្ញុំផង!'),
+    # Safe prefix/phrase tightening only (never deletes the rest of the sentence)
+    safe_tighten = [
+        (r'ឆាប់រត់ចេញពីទីនេះទៅ', 'ឆាប់រត់ទៅ!'),
+        (r'ឆាប់រត់គេចខ្លួនទៅ', 'ឆាប់រត់ទៅ!'),
+        (r'តើអ្នកយកសិទ្ធិអីមក', 'ឯងអាងអី'),
+        (r'តើឯងយកសិទ្ធិអីមក', 'ឯងអាងអី'),
+        (r'តើមានរឿងអ្វីកើតឡើង', 'មានរឿងអី'),
+        (r'តើអ្នកចង់យ៉ាងម៉េច', 'ឯងចង់ម៉េច'),
+        (r'តើឯងចង់យ៉ាងម៉េច', 'ឯងចង់ម៉េច'),
+        (r'មេត្តាជួយជីវិតខ្ញុំផង', 'ជួយផង'),
+        (r'បិទមាត់របស់អ្នកភ្លាម', 'បិទមាត់!'),
+        (r'បិទមាត់របស់ឯងភ្លាម', 'បិទមាត់!'),
+        (r'ខ្ញុំសុំទោសចំពោះរឿងនេះ', 'ខ្ញុំសុំទោស'),
     ]
-
-    for pat, rep in overlong_replacements:
+    t = text
+    for pat, rep in safe_tighten:
         t = re.sub(pat, rep, t)
-
     return t
 
 def refine_khmer_dialogue(text: str, genre: str = "wuxia", duration: float = 0.0) -> str:
