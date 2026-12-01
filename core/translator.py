@@ -137,9 +137,9 @@ def refine_khmer_dialogue(text: str, genre: str = "wuxia", duration: float = 0.0
         return ""
     
     t = text.strip()
-    # Strip any leaked Thai characters (\u0E00-\u0E7F) or remaining Chinese characters (\u4E00-\u9FFF)
-    t = re.sub(r'[\u0e00-\u0e7f]+', '', t)
-    t = re.sub(r'[\u4e00-\u9fff]+', '', t)
+    # Strip leaked Thai, Chinese, or stray non-Khmer scripts (e.g. Tagbanwa \u1731)
+    t = re.sub(r'[\u0e00-\u0e7f\u4e00-\u9fff\u1700-\u177f]+', '', t)
+    t = re.sub(r'[^\u1780-\u17ffa-zA-Z0-9\s\.\,\!\?\:\;\-\(\)\"\'…។៕ៗ]+', '', t)
     t = re.sub(r'\s+', ' ', t).strip()
     # Begging for life or asking for mercy in combat addresses a warrior/hero (អ្នកក្លាហាន), not a hospital doctor
     t = re.sub(r'(?:លោក)?គ្រូពេទ្យ\s*(?=(?:មេត្តា|សង្គ្រោះ|លើកលែង|កុំសម្លាប់|ទុកជីវិត))', 'អ្នកក្លាហាន ', t)

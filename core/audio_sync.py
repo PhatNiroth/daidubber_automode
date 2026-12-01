@@ -7,26 +7,26 @@ from pydub import AudioSegment
 from utils.logger import logger
 from utils.file_utils import get_media_duration
 
-def trim_tts_silence(audio: AudioSegment, pad_start_ms: int = 80, pad_end_ms: int = 140) -> AudioSegment:
+def trim_tts_silence(audio: AudioSegment, pad_start_ms: int = 40, pad_end_ms: int = 75) -> AudioSegment:
     """
-    Trims Edge-TTS leading/trailing dead air while preserving natural speech onset and decay.
-    Uses conservative -68dBFS threshold and generous padding + 8ms micro-fade so soft initial/final
-    Khmer consonants are NEVER cut off or clicked.
+    Trims Edge-TTS leading/trailing dead air cleanly while preserving natural speech onset and decay.
+    Uses -55dBFS threshold and 40ms/75ms padding + micro-fade so soft initial/final Khmer
+    consonants stay crisp without leaving dragging dead-air tails.
     """
     try:
         from pydub.silence import detect_leading_silence
-        start_trim = detect_leading_silence(audio, silence_threshold=-68.0)
+        start_trim = detect_leading_silence(audio, silence_threshold=-55.0)
         start_pos = max(0, start_trim - pad_start_ms)
         trimmed = audio[start_pos:]
 
         rev = trimmed.reverse()
-        end_trim = detect_leading_silence(rev, silence_threshold=-68.0)
+        end_trim = detect_leading_silence(rev, silence_threshold=-55.0)
         end_pos = max(0, end_trim - pad_end_ms)
         clean = rev[end_pos:].reverse()
-        if len(clean) < 200 and len(audio) >= 200:
+        if len(clean) < 180 and len(audio) >= 180:
             return audio
         if len(clean) > 40:
-            clean = clean.fade_in(8).fade_out(10)
+            clean = clean.fade_in(6).fade_out(8)
         return clean
     except Exception as e:
         logger.warning(f"Error trimming TTS silence: {e}")
@@ -151,7 +151,7 @@ class AudioSyncEngine:
                 continue
             try:
                 raw_audio = AudioSegment.from_file(audio_path)
-                clean_audio = trim_tts_silence(raw_audio, pad_start_ms=80, pad_end_ms=140)
+                clean_audio = trim_tts_silence(raw_audio, pad_start_ms=40, pad_end_ms=75)
                 clean_file = str(temp_path / f"clean_seg_{i:04d}.wav")
                 clean_audio.export(clean_file, format="wav")
                 cleaned_audio_map[i] = (clean_audio, clean_file)
@@ -164,8 +164,8 @@ class AudioSyncEngine:
                 except Exception:
                     pass
 
-        # 2. Second Pass: Drift-aware time-stretch targeting available window without exceeding video end
-        safe_max_stretch = min(1.65, max(1.0, self.max_stretch_ratio * 1.25))
+        # 2. Second Pass: Drift-aware time-stretch targeting natural mouth alignment without cumulative drift
+        safe_max_stretch = min(1.70, max(1.0, self.max_stretch_ratio * 1.28))
         stretch_tasks = []
         sim_pos_sec = 0.0
 
@@ -177,19 +177,20 @@ class AudioSyncEngine:
             start_sec = max(0.0, float(seg.get("start", 0.0)))
             end_sec = max(start_sec + 0.4, float(seg.get("end", start_sec + 0.4)))
             eff_start_sec = max(start_sec, sim_pos_sec)
-            nominal_dur = max(0.6, end_sec - start_sec)
+            has_drift = (eff_start_sec - start_sec) > 0.05
+            nominal_dur = max(0.55, end_sec - start_sec)
 
-            # Calculate actual remaining window from eff_start_sec before next line or video end
             if i + 1 < len(segments):
                 next_start = float(segments[i + 1].get("start", end_sec))
-                if next_start > eff_start_sec + 0.35:
+                if next_start > eff_start_sec + 0.30:
                     available_dur = next_start - eff_start_sec - 0.025
-                    target_dur = max(0.55, min(nominal_dur, available_dur))
+                    # Allow up to 0.25s tail room into genuine silence when NOT drifting so voice isn't rushed
+                    soft_cap = nominal_dur if has_drift else (nominal_dur + 0.25)
+                    target_dur = max(0.50, min(soft_cap, available_dur))
                 else:
-                    # Catching up drift when previous line slightly overran next_start
-                    target_dur = max(0.55, nominal_dur * 0.88)
+                    target_dur = max(0.50, nominal_dur * 0.85)
             else:
-                remaining_to_end = max(0.55, total_duration - eff_start_sec - 0.08)
+                remaining_to_end = max(0.50, total_duration - eff_start_sec - 0.08)
                 target_dur = min(nominal_dur, remaining_to_end)
 
             actual_dur = len(clean_audio) / 1000.0
@@ -197,7 +198,6 @@ class AudioSyncEngine:
 
             if actual_dur > target_dur and self.enable_time_stretch:
                 speed_ratio = actual_dur / target_dur
-                # Allow gentle extra catch-up (up to 1.95x) ONLY on last 3 lines if needed so video end never cuts speech
                 ceiling = safe_max_stretch
                 if i >= len(segments) - 3 and (eff_start_sec + actual_dur / safe_max_stretch) > (total_duration - 0.05):
                     ceiling = min(1.95, max(safe_max_stretch, speed_ratio))

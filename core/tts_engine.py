@@ -12,23 +12,25 @@ from utils.file_utils import get_media_duration
 from core.translator import contains_chinese, fallback_translate_text
 
 # Global Semaphore to prevent Microsoft Edge-TTS rate-limiting across concurrent videos
-_global_tts_thread_limiter = threading.Semaphore(3)
+_global_tts_thread_limiter = threading.Semaphore(2)
 
 def clean_khmer_tts_text(text: str, target_voice: str = "km-KH-PisethNeural") -> str:
     """
     Sanitizes Khmer text for Microsoft Azure Edge-TTS:
-    1. Removes foreign Chinese or Thai characters.
+    1. Removes foreign Chinese, Thai, or stray non-Khmer characters (e.g. Tagbanwa).
     2. Strips leading and trailing dots, ellipses (... or …), dashes, tildes (~, _, -) that crash Azure Khmer G2P.
-    3. Normalizes repeated dots or ellipses inside text to a single comma pause.
+    3. Normalizes repeated dots or ellipses inside text.
     4. Strips bracketed annotations.
     5. Fallbacks safely to polite affirmation if text becomes empty.
     """
     clean = text.strip()
-    clean = re.sub(r'[\u4e00-\u9fff\u0e00-\u0e7f\x00-\x1f\x7f-\x9f]', '', clean).strip()
+    clean = re.sub(r'[\u4e00-\u9fff\u0e00-\u0e7f\u1700-\u177f\x00-\x1f\x7f-\x9f]', '', clean).strip()
+    clean = re.sub(r'[^\u1780-\u17ffa-zA-Z0-9\s\.\,\!\?\:\;\-\(\)\"\'…។៕ៗ]+', '', clean).strip()
     clean = re.sub(r'[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]', '', clean).strip()
     clean = re.sub(r'[\.\…\~—\-_]+$', '', clean).strip()
     clean = re.sub(r'^[\.\…\~—\-_]+', '', clean).strip()
     clean = re.sub(r'[\.\…]{2,}', ' ', clean).strip()
+    clean = re.sub(r'\s+', ' ', clean).strip()
     if not clean:
         clean = "បាទ" if "Piseth" in target_voice else "ចាស"
     return clean
@@ -73,6 +75,13 @@ class KhmerTTSEngine:
         self.pitch = pitch
         self.max_concurrent = min(max_concurrent, 2)
 
+    def _effective_rate(self, requested_rate: Optional[str] = None) -> str:
+        """Uses crisp +14% natural drama cadence when default +0% is configured so voice never drags."""
+        r = (requested_rate or self.speed or "+0%").strip()
+        if r == "+0%" or r == "0%":
+            return "+14%"
+        return r if (r.startswith(("+", "-")) and r.endswith("%")) else "+14%"
+
     def set_voice(self, voice: str):
         self.voice = voice
 
@@ -87,12 +96,13 @@ class KhmerTTSEngine:
         text: str,
         voice: str,
         temp_dir: Path,
+        rate: str = "+14%",
         depth: int = 0
     ) -> List[str]:
         """
-        Recursively synthesizes a Khmer phrase by splitting at spaces or atomic Khmer
-        syllable boundaries whenever Microsoft Edge-TTS rejects a long compound cluster.
-        Guarantees every spoken word is preserved without falling back to 'បាទ'/'ចាស'.
+        Emergency fallback ONLY when an entire sentence fails 4 consecutive intact attempts.
+        Splits strictly at major clauses or >= 5-syllable boundaries so phrases remain fluent
+        and never stutter syllable-by-syllable.
         """
         clean_t = clean_khmer_tts_text(text, voice)
         if not clean_t:
@@ -100,8 +110,8 @@ class KhmerTTSEngine:
 
         cf = str(temp_dir / f"rchunk_{depth}_{int(random.random()*100000)}.mp3")
         try:
-            comm = edge_tts.Communicate(text=clean_t, voice=voice, rate="+0%", pitch="+0Hz")
-            await asyncio.wait_for(comm.save(cf), timeout=10.0)
+            comm = edge_tts.Communicate(text=clean_t, voice=voice, rate=rate, pitch="+0Hz")
+            await asyncio.wait_for(comm.save(cf), timeout=12.0)
             if os.path.exists(cf) and os.path.getsize(cf) > 100:
                 return [cf]
         except Exception:
@@ -109,46 +119,52 @@ class KhmerTTSEngine:
                 try: os.remove(cf)
                 except Exception: pass
 
-        if depth >= 5:
+        if depth >= 3:
             return []
 
-        # Split by spaces/punctuation first, otherwise split atomic Khmer syllable tokens in half
-        space_parts = [p.strip() for p in re.split(r'[\s\.\,\!\?។]+', clean_t) if p.strip()]
-        if len(space_parts) >= 2:
-            mid = len(space_parts) // 2
-            left = " ".join(space_parts[:mid])
-            right = " ".join(space_parts[mid:])
+        # Split at punctuation/clause boundaries first (keep >= 2-word clauses together)
+        clause_parts = [p.strip() for p in re.split(r'[\.\,\!\?។]+', clean_t) if p.strip()]
+        if len(clause_parts) >= 2:
+            mid = len(clause_parts) // 2
+            left = " ".join(clause_parts[:mid])
+            right = " ".join(clause_parts[mid:])
         else:
-            syllables = split_khmer_syllables(clean_t)
-            if len(syllables) < 3:
-                # Retry once briefly on transient glitch before giving up on a tiny 1-2 syllable atom
-                await asyncio.sleep(0.5)
-                try:
-                    comm = edge_tts.Communicate(text=clean_t, voice=voice, rate="+0%", pitch="+0Hz")
-                    await asyncio.wait_for(comm.save(cf), timeout=10.0)
-                    if os.path.exists(cf) and os.path.getsize(cf) > 100:
-                        return [cf]
-                except Exception:
-                    if os.path.exists(cf):
-                        try: os.remove(cf)
-                        except Exception: pass
-                return []
-            mid = len(syllables) // 2
-            left = "".join(syllables[:mid])
-            right = "".join(syllables[mid:])
+            space_parts = [p.strip() for p in clean_t.split() if p.strip()]
+            if len(space_parts) >= 4:
+                mid = len(space_parts) // 2
+                left = " ".join(space_parts[:mid])
+                right = " ".join(space_parts[mid:])
+            else:
+                syllables = split_khmer_syllables(clean_t)
+                if len(syllables) < 10:
+                    # Do NOT chop short phrases below 5 syllables; retry intact once after brief pause
+                    await asyncio.sleep(0.8)
+                    try:
+                        comm = edge_tts.Communicate(text=clean_t, voice=voice, rate=rate, pitch="+0Hz")
+                        await asyncio.wait_for(comm.save(cf), timeout=12.0)
+                        if os.path.exists(cf) and os.path.getsize(cf) > 100:
+                            return [cf]
+                    except Exception:
+                        if os.path.exists(cf):
+                            try: os.remove(cf)
+                            except Exception: pass
+                    return []
+                mid = len(syllables) // 2
+                left = "".join(syllables[:mid])
+                right = "".join(syllables[mid:])
 
-        left_files = await self._synthesize_chunk_recursive(left, voice, temp_dir, depth + 1)
-        right_files = await self._synthesize_chunk_recursive(right, voice, temp_dir, depth + 1)
+        left_files = await self._synthesize_chunk_recursive(left, voice, temp_dir, rate=rate, depth=depth + 1)
+        right_files = await self._synthesize_chunk_recursive(right, voice, temp_dir, rate=rate, depth=depth + 1)
         return left_files + right_files
 
-    async def _synthesize_clause_concat(self, text: str, output_path: str, voice: str) -> bool:
-        """Splits a compound sentence safely at word/syllable boundaries and stitches audio seamlessly."""
+    async def _synthesize_clause_concat(self, text: str, output_path: str, voice: str, rate: str = "+14%") -> bool:
+        """Splits a stubborn long sentence only into large fluent clauses and stitches seamlessly."""
         temp_dir = Path(output_path).parent / "chunks"
         temp_dir.mkdir(parents=True, exist_ok=True)
         chunk_files = []
         try:
             segmented = segment_khmer_words_for_tts(text)
-            chunk_files = await self._synthesize_chunk_recursive(segmented, voice, temp_dir, depth=0)
+            chunk_files = await self._synthesize_chunk_recursive(segmented, voice, temp_dir, rate=rate, depth=0)
             if not chunk_files:
                 return False
 
@@ -157,22 +173,22 @@ class KhmerTTSEngine:
                 shutil.move(chunk_files[0], output_path)
                 return os.path.exists(output_path) and os.path.getsize(output_path) > 100
 
-            # Stitch decoded chunks smoothly via pydub (trims Edge-TTS dead air between sub-chunks)
+            # Trim Edge-TTS dead air tightly (-52dBFS, 18ms pad) so clauses flow seamlessly without dragging
             from pydub import AudioSegment
             from pydub.silence import detect_leading_silence
             combined = AudioSegment.empty()
-            for idx, cf in enumerate(chunk_files):
+            for cf in chunk_files:
                 seg_aud = AudioSegment.from_file(cf)
                 try:
-                    s_trim = max(0, detect_leading_silence(seg_aud, silence_threshold=-65.0) - 35)
+                    s_trim = max(0, detect_leading_silence(seg_aud, silence_threshold=-52.0) - 18)
                     seg_aud = seg_aud[s_trim:]
                     rev = seg_aud.reverse()
-                    e_trim = max(0, detect_leading_silence(rev, silence_threshold=-65.0) - 45)
+                    e_trim = max(0, detect_leading_silence(rev, silence_threshold=-52.0) - 22)
                     seg_aud = rev[e_trim:].reverse()
                 except Exception:
                     pass
-                if len(combined) > 0 and len(seg_aud) > 20:
-                    combined = combined.append(seg_aud, crossfade=12)
+                if len(combined) > 0 and len(seg_aud) > 25:
+                    combined = combined.append(seg_aud, crossfade=15)
                 else:
                     combined += seg_aud
 
@@ -196,41 +212,39 @@ class KhmerTTSEngine:
         rate: Optional[str] = None
     ) -> bool:
         """
-        Synthesize a single text sentence into an audio file strictly using Microsoft Neural Edge-TTS.
-        Guarantees 100% voice purity & spoken content integrity:
-        - Male lines strictly km-KH-PisethNeural; Female lines strictly km-KH-SreymomNeural.
-        - Progressive sanitization -> word segmentation -> grapheme-safe recursive chunk synthesis.
-        - Hard 12-second timeout preventing stalled WebSocket hangs.
+        Synthesizes an entire Khmer sentence smoothly in ONE single Edge-TTS call whenever possible.
+        Retries the intact sentence with rate-limit backoff before ever attempting clause splitting,
+        eliminating robotic chunk-by-chunk stuttering and dragging.
         """
         target_voice = voice_name if voice_name in ["km-KH-PisethNeural", "km-KH-SreymomNeural"] else "km-KH-PisethNeural"
         clean_text = clean_khmer_tts_text(text, target_voice)
         safe_pitch = "+0Hz"
-        safe_rate = "+0%"
+        safe_rate = self._effective_rate(rate)
 
         async with sem:
-            # 5 resilient retry attempts prioritizing full-sentence preservation
+            # Tiny stagger prevents simultaneous WebSocket connection spikes
+            await asyncio.sleep(random.uniform(0.03, 0.12))
+
             for attempt_idx in range(5):
                 try:
                     if os.path.exists(output_path):
                         try: os.remove(output_path)
                         except Exception: pass
 
-                    if attempt_idx == 0:
+                    if attempt_idx in (0, 1):
+                        # Retry full intact text first (99% of errors are transient throttling/timeouts)
                         txt_to_speak = clean_text
-                    elif attempt_idx == 1:
-                        txt_to_speak = segment_khmer_words_for_tts(clean_text)
                     elif attempt_idx == 2:
-                        pure_khmer = re.sub(r'[^\u1780-\u17dd\s]', ' ', segment_khmer_words_for_tts(clean_text))
+                        # Single-call word segmentation fallback
+                        txt_to_speak = segment_khmer_words_for_tts(clean_text)
+                    elif attempt_idx == 3:
+                        # Single-call pure Khmer + punctuation normalization
+                        pure_khmer = re.sub(r'[^\u1780-\u17dd\s\?\!]', ' ', segment_khmer_words_for_tts(clean_text))
                         pure_khmer = re.sub(r'\s+', ' ', pure_khmer).strip()
                         txt_to_speak = pure_khmer if len(pure_khmer) >= 2 else clean_text
-                    elif attempt_idx == 3:
-                        # Recursive grapheme-safe clause/syllable synthesis (preserves ALL words!)
-                        if await self._synthesize_clause_concat(clean_text, output_path, target_voice):
-                            return True
-                        continue
                     else:
-                        # Second attempt at recursive grapheme-safe synthesis after backoff
-                        if await self._synthesize_clause_concat(clean_text, output_path, target_voice):
+                        # Last resort ONLY: fluent >=5-syllable clause concat
+                        if await self._synthesize_clause_concat(clean_text, output_path, target_voice, rate=safe_rate):
                             return True
                         return False
 
@@ -240,14 +254,14 @@ class KhmerTTSEngine:
                         rate=safe_rate,
                         pitch=safe_pitch
                     )
-                    await asyncio.wait_for(communicate.save(output_path), timeout=12.0)
+                    await asyncio.wait_for(communicate.save(output_path), timeout=15.0)
                     if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
                         return True
                 except Exception as e:
                     if attempt_idx == 4:
                         logger.error(f"TTS error on [{target_voice}] '{clean_text[:25]}...': {e}")
                     else:
-                        backoff = (1.0 * (attempt_idx + 1)) + random.uniform(0.1, 0.3)
+                        backoff = (1.2 * (attempt_idx + 1)) + random.uniform(0.15, 0.45)
                         await asyncio.sleep(backoff)
 
             return False
@@ -295,7 +309,7 @@ class KhmerTTSEngine:
                 voice_to_use = self.voice
 
             seg_pitch = "+0Hz"
-            seg_rate = "+0%"
+            seg_rate = self._effective_rate(self.speed)
 
             task = self._synthesize_single(km_text, audio_file, voice_to_use, sem, pitch=seg_pitch, rate=seg_rate)
             tasks.append(task)
@@ -308,7 +322,7 @@ class KhmerTTSEngine:
             final_segments = []
             for (seg, audio_file, voice_used, pitch_used, rate_used), success in zip(indexed_segments, results_flags):
                 if not (success and os.path.exists(audio_file) and os.path.getsize(audio_file) > 100):
-                    # Pure Edge-TTS Sequential Recovery (strictly voice_used, pitch=+0Hz, rate=+0%)
+                    # Pure Edge-TTS Sequential Recovery
                     logger.warning(f"⚠️ កំពុងព្យាយាមបង្កើតសំឡេងឡើងវិញដោយប្រុងប្រយ័ត្នសម្រាប់ប្រយោគ #{seg.get('id')} ({voice_used})...")
                     try:
                         await asyncio.sleep(1.0)
@@ -319,7 +333,7 @@ class KhmerTTSEngine:
                             voice_name=voice_used,
                             sem=retry_sem,
                             pitch="+0Hz",
-                            rate="+0%"
+                            rate=rate_used
                         )
                     except Exception as e_rec:
                         logger.error(f"Pure Edge-TTS recovery error for #{seg.get('id')}: {e_rec}")

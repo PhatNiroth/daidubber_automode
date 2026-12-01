@@ -82,9 +82,10 @@ def is_non_speech_or_hallucination(text: str) -> bool:
     # Music symbols
     if re.fullmatch(r'[♪♫♩♬\s\.\,\!\?\-—_~]+', t):
         return True
-    # Boilerplate hallucinations
+    # Boilerplate & Whisper initial_prompt hallucinations (e.g. '对白，', '台词')
     bp = [
-        r'^(?:请?点赞(?:投币)?(?:关注|收藏)?|感谢收看|谢谢观看|欢迎订阅|关注我|下期更精彩|字幕由.*提供|本视频由.*制作|严禁转载).*$'
+        r'^(?:请?点赞(?:投币)?(?:关注|收藏)?|感谢收看|谢谢观看|欢迎订阅|关注我|下期更精彩|字幕由.*提供|本视频由.*制作|严禁转载).*$',
+        r'^(?:对白|台词|旁白|字幕|古装武侠|影视剧|电视剧|精彩对白)[，。,.!?！？\s]*$'
     ]
     for p in bp:
         if re.search(p, t, flags=re.IGNORECASE):
@@ -136,13 +137,12 @@ def deduplicate_crowd_segments(segments: List[Dict[str, Any]], max_time_gap: flo
 
 def merge_short_adjacent_segments(
     segments: List[Dict[str, Any]],
-    max_gap: float = 0.30,
-    max_combined_dur: float = 4.2
+    max_gap: float = 0.12,
+    max_combined_dur: float = 3.5
 ) -> List[Dict[str, Any]]:
     """
-    Carefully merges broken syllables and clauses within the same sentence (<= 0.35s gap)
-    while strictly preserving separate speaker turns and subtitle boundaries.
-    Does not merge across sentence boundaries or different character lines.
+    Merges ONLY tiny broken word fragments (<= 3 chars or < 0.70s) separated by <= 0.12s.
+    Strictly preserves separate speaker turns so two characters never get fused into one voice.
     """
     if not segments or len(segments) <= 1:
         return segments
@@ -154,16 +154,21 @@ def merge_short_adjacent_segments(
         gap = round(nxt["start"] - current["end"], 2)
         comb_dur = round(nxt["end"] - current["start"], 2)
         cur_txt = current["text"].strip()
+        nxt_txt = nxt["text"].strip()
         has_full_stop = bool(cur_txt and cur_txt[-1] in "。！？!?…")
+        cur_chars = len(re.sub(r'[^\w\u4e00-\u9fff]', '', cur_txt))
+        nxt_chars = len(re.sub(r'[^\w\u4e00-\u9fff]', '', nxt_txt))
+        cur_dur = float(current.get("duration", current["end"] - current["start"]))
 
+        # Only merge if current or next is a tiny broken syllable/fragment (not full multi-word clauses)
+        is_fragment = (cur_chars <= 3 or cur_dur < 0.65 or nxt_chars <= 2)
         can_merge = False
-        if not has_full_stop and gap <= max_gap and comb_dur <= max_combined_dur:
+        if not has_full_stop and is_fragment and gap <= max_gap and comb_dur <= max_combined_dur:
             can_merge = True
 
         if can_merge:
             current["end"] = nxt["end"]
             current["duration"] = comb_dur
-            nxt_txt = nxt["text"].strip()
             if cur_txt and cur_txt[-1] in "，,":
                 current["text"] = f"{cur_txt}{nxt_txt}"
             else:
@@ -341,9 +346,9 @@ class ChineseTranscriber:
         init_prompt: str
     ) -> List[Dict[str, Any]]:
         """
-        Safety audit: Scans vocal audio RMS energy for any active vocal intervals (>= 0.60s)
-        not covered by Whisper segments and re-transcribes those exact slices directly.
-        Guarantees 100% speech coverage without 30-second sliding-window drops.
+        Safety audit: Scans vocal audio RMS energy for any active vocal intervals (>= 0.85s)
+        not covered by Whisper segments and re-transcribes those exact slices directly
+        WITHOUT initial_prompt to avoid echoing prompt words like '对白' on footsteps/noise.
         """
         try:
             import numpy as np
@@ -359,7 +364,7 @@ class ChineseTranscriber:
             rms = np.sqrt(np.mean(samples[:n_frames * hop].reshape(n_frames, hop) ** 2, axis=1) + 1e-12)
             db = 20.0 * np.log10(rms)
             noise_floor = float(np.percentile(db, 15))
-            active_thresh = max(-42.0, min(-28.0, noise_floor + 14.0))
+            active_thresh = max(-36.0, min(-25.0, noise_floor + 16.0))
             active = db > active_thresh
 
             # Build mask of already-covered frames (with 0.35s pad around detected segments)
@@ -370,8 +375,7 @@ class ChineseTranscriber:
                 covered[i0:i1] = True
 
             uncovered_active = active & (~covered)
-            # Bridge tiny <= 0.30s (6 frame) dips inside uncovered speech
-            gap_bridge = 6
+            gap_bridge = 5
             raw_regions = []
             in_reg = False
             reg_s = 0
@@ -385,11 +389,11 @@ class ChineseTranscriber:
                 elif in_reg and (idx - last_active) > gap_bridge:
                     in_reg = False
                     dur_s = (last_active - reg_s + 1) * 0.05
-                    if dur_s >= 0.65:
+                    if dur_s >= 0.85:
                         raw_regions.append((reg_s * 0.05, (last_active + 1) * 0.05))
             if in_reg:
                 dur_s = (last_active - reg_s + 1) * 0.05
-                if dur_s >= 0.65:
+                if dur_s >= 0.85:
                     raw_regions.append((reg_s * 0.05, (last_active + 1) * 0.05))
 
             if not raw_regions:
@@ -399,9 +403,9 @@ class ChineseTranscriber:
             temp_dir = Path(audio_wav).parent
             total_dur = len(aud) / 1000.0
             for r_idx, (r_s, r_e) in enumerate(raw_regions):
-                slice_start = max(0.0, r_s - 0.40)
-                slice_end = min(total_dur, r_e + 0.40)
-                if slice_end - slice_start < 0.8:
+                slice_start = max(0.0, r_s - 0.35)
+                slice_end = min(total_dur, r_e + 0.35)
+                if slice_end - slice_start < 0.9:
                     continue
                 slice_wav = str(temp_dir / f"asr_gap_{r_idx}.wav")
                 try:
@@ -413,21 +417,21 @@ class ChineseTranscriber:
                         beam_size=5,
                         temperature=(0.0, 0.2, 0.4),
                         condition_on_previous_text=False,
-                        vad_filter=False,
-                        no_speech_threshold=0.85,
-                        initial_prompt=init_prompt,
+                        vad_filter=True,
+                        vad_parameters=dict(threshold=0.35, min_speech_duration_ms=200),
+                        no_speech_threshold=0.60,
+                        initial_prompt=None,
                         word_timestamps=True
                     )
                     sub_cleaned = process_faster_whisper_segments(raw_sub, max_word_gap=0.55)
                     for sc in sub_cleaned:
                         sc_s = round(slice_start + sc["start"], 2)
                         sc_e = round(slice_start + sc["end"], 2)
-                        # Check it doesn't heavily overlap an existing segment
                         overlaps = any(
                             min(sc_e, float(ex["end"])) - max(sc_s, float(ex["start"])) > 0.35
                             for ex in segments
                         )
-                        if not overlaps and sc_e - sc_s >= 0.25:
+                        if not overlaps and sc_e - sc_s >= 0.30:
                             recovered_segs.append({
                                 "start": sc_s,
                                 "end": sc_e,
@@ -448,6 +452,89 @@ class ChineseTranscriber:
                 return combined
         except Exception as e:
             logger.warning(f"Acoustic gap recovery skipped ({e})")
+        return segments
+
+    def _snap_segments_to_vocal_onset(self, audio_wav: str, segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Aligns segment start/end timestamps to true vocal energy onset/offset in vocals.wav.
+        Fixes Whisper word-timestamp artifacts where a segment starts 1-2s early in silence
+        or bleeds over an internal pause before the actor actually opens their mouth.
+        """
+        if not segments:
+            return segments
+        try:
+            import numpy as np
+            from pydub import AudioSegment
+
+            aud = AudioSegment.from_file(audio_wav).set_channels(1).set_frame_rate(16000)
+            samples = np.array(aud.get_array_of_samples(), dtype=np.float32) / 32768.0
+            hop = 400  # 25ms precision
+            n_frames = len(samples) // hop
+            if n_frames < 10:
+                return segments
+
+            rms = np.sqrt(np.mean(samples[:n_frames * hop].reshape(n_frames, hop) ** 2, axis=1) + 1e-12)
+            db = 20.0 * np.log10(rms)
+
+            snapped_count = 0
+            for seg in segments:
+                st = float(seg["start"])
+                en = float(seg["end"])
+                if en - st < 0.6:
+                    continue
+                i0 = max(0, int(st / 0.025))
+                i1 = min(n_frames, int(en / 0.025))
+                if i1 - i0 < 12:
+                    continue
+                seg_db = db[i0:i1]
+                peak_db = float(np.max(seg_db))
+                if peak_db < -30.0:
+                    continue
+                quiet_thresh = max(-38.0, peak_db - 22.0)
+                raw_active = seg_db >= quiet_thresh
+                # Require >= 2 active frames in a 3-frame (75ms) window so isolated 25ms noise blips don't break silence gaps
+                active_mask = np.array([
+                    np.sum(raw_active[max(0, m-1):min(len(raw_active), m+2)]) >= 2
+                    for m in range(len(raw_active))
+                ], dtype=bool)
+
+                # 1) Check if there is an internal silence gap >= 0.60s (24 frames) inside the first 78%
+                # followed by the main speech burst -> snap start to onset after the internal silence!
+                best_onset_rel = None
+                run_quiet = 0
+                for k, is_act in enumerate(active_mask):
+                    if not is_act:
+                        run_quiet += 1
+                    else:
+                        if run_quiet >= 24 and k <= int(len(active_mask) * 0.78) and np.sum(active_mask[k:k+8]) >= 4:
+                            best_onset_rel = k
+                        run_quiet = 0
+
+                if best_onset_rel is not None:
+                    new_st = round(max(st, (i0 + best_onset_rel) * 0.025 - 0.04), 2)
+                    if en - new_st >= 0.40 and new_st - st >= 0.25:
+                        seg["start"] = new_st
+                        seg["duration"] = round(en - new_st, 2)
+                        snapped_count += 1
+                        continue
+
+                # 2) Otherwise trim leading dead silence >= 0.25s (10 frames) at very start of segment
+                first_act = None
+                for k in range(len(active_mask) - 4):
+                    if np.sum(active_mask[k:k+4]) >= 3:
+                        first_act = k
+                        break
+                if first_act is not None and first_act >= 10:
+                    new_st = round(max(st, (i0 + first_act) * 0.025 - 0.04), 2)
+                    if en - new_st >= 0.40 and new_st - st >= 0.20:
+                        seg["start"] = new_st
+                        seg["duration"] = round(en - new_st, 2)
+                        snapped_count += 1
+
+            if snapped_count > 0:
+                logger.info(f"🎯 កែតម្រូវម៉ោងចាប់ផ្តើមនិយាយឱ្យចំមាត់តួអង្គចំនួន {snapped_count} កន្លែង (Acoustic Lip-Onset Snap)!")
+        except Exception as e:
+            logger.warning(f"Acoustic onset snap warning ({e})")
         return segments
 
     def transcribe(self, audio_path: str, genre: str = "wuxia") -> List[Dict[str, Any]]:
@@ -484,7 +571,7 @@ class ChineseTranscriber:
                         threshold=0.25,
                         min_speech_duration_ms=100,
                         min_silence_duration_ms=250,
-                        speech_pad_ms=250
+                        speech_pad_ms=150
                     ),
                     no_speech_threshold=0.80,
                     initial_prompt=init_prompt,
@@ -527,8 +614,11 @@ class ChineseTranscriber:
                         "text": text
                     })
 
-            # Merge micro-fragments within same speech clause without fusing separate speaker turns
-            cleaned_segments = merge_short_adjacent_segments(cleaned_segments, max_gap=0.30, max_combined_dur=4.2)
+            # Merge ONLY tiny broken word fragments while strictly keeping separate speaker turns apart
+            cleaned_segments = merge_short_adjacent_segments(cleaned_segments, max_gap=0.12, max_combined_dur=3.5)
+
+            # Snap start timestamps accurately to true vocal onset (fixes early-talking timeline drift)
+            cleaned_segments = self._snap_segments_to_vocal_onset(str(processed_audio), cleaned_segments)
 
             # Apply Smart Crowd & Repetitive Dialogue Deduplication Filter
             total_before = len(cleaned_segments)
