@@ -14,19 +14,140 @@ from core.translator import contains_chinese, fallback_translate_text
 # Global Semaphore to prevent Microsoft Edge-TTS rate-limiting across concurrent videos
 _global_tts_thread_limiter = threading.Semaphore(2)
 
+_KHMER_DIGIT_TRANS = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+_KHMER_UNITS = ["សូន្យ", "មួយ", "ពីរ", "បី", "បួន", "ប្រាំ", "ប្រាំមួយ", "ប្រាំពីរ", "ប្រាំបី", "ប្រាំបួន"]
+_KHMER_TENS = {
+    2: "ម្ភៃ",
+    3: "សាមសិប",
+    4: "សែសិប",
+    5: "ហាសិប",
+    6: "ហុកសិប",
+    7: "ចិតសិប",
+    8: "ប៉ែតសិប",
+    9: "កៅសិប",
+}
+
+
+def _khmer_int_to_words(n: int) -> str:
+    """Converts a non-negative integer into spaced spoken Khmer words safe for Edge-TTS G2P."""
+    if n < 10:
+        return _KHMER_UNITS[n]
+    if n < 20:
+        rem = n % 10
+        return "ដប់" if rem == 0 else f"ដប់ {_KHMER_UNITS[rem]}"
+    if n < 100:
+        tens, rem = divmod(n, 10)
+        base = _KHMER_TENS[tens]
+        return base if rem == 0 else f"{base} {_KHMER_UNITS[rem]}"
+    if n < 1000:
+        hundreds, rem = divmod(n, 100)
+        base = f"{_KHMER_UNITS[hundreds]} រយ"
+        return base if rem == 0 else f"{base} {_khmer_int_to_words(rem)}"
+    if n < 10000:
+        thousands, rem = divmod(n, 1000)
+        base = f"{_KHMER_UNITS[thousands]} ពាន់"
+        return base if rem == 0 else f"{base} {_khmer_int_to_words(rem)}"
+    if n < 100000:
+        ten_thousands, rem = divmod(n, 10000)
+        base = f"{_khmer_UNITS[ten_thousands]} ម៉ឺន"
+        return base if rem == 0 else f"{base} {_khmer_int_to_words(rem)}"
+    if n < 1000000:
+        hundred_thousands, rem = divmod(n, 100000)
+        base = f"{_KHMER_UNITS[hundred_thousands]} សែន"
+        return base if rem == 0 else f"{base} {_khmer_int_to_words(rem)}"
+    millions, rem = divmod(n, 1000000)
+    base = f"{_khmer_int_to_words(millions)} លាន"
+    return base if rem == 0 else f"{base} {_khmer_int_to_words(rem)}"
+
+
+def _digits_to_khmer_words(raw_digits: str) -> str:
+    """Converts Khmer or ASCII digit sequence into spoken Khmer words."""
+    ascii_digits = raw_digits.translate(_KHMER_DIGIT_TRANS)
+    if not ascii_digits.isdigit():
+        return raw_digits
+    # Leading-zero codes (e.g. room 09, phone 012) or huge IDs (>999M): read digit by digit
+    if (len(ascii_digits) > 1 and ascii_digits.startswith("0")) or len(ascii_digits) > 9:
+        return " ".join(_KHMER_UNITS[int(ch)] for ch in ascii_digits)
+    return _khmer_int_to_words(int(ascii_digits))
+
+
+def normalize_khmer_pronunciation(text: str) -> str:
+    """
+    Normalizes Khmer colloquial spellings, G2P-breaking `-ស` / `ហ្ហ...` particles,
+    common English acronyms, and Khmer/Arabic digits into standard pronounceable Khmer script
+    so Azure Edge-TTS never spells words letter-by-letter (e.g. 'តាស' -> 'តា ស').
+    """
+    t = text
+
+    # 1. Fix non-standard colloquial particles & slang that Azure G2P misreads letter-by-letter or drops.
+    # Boundary checks: (?<!\u17d2) ensures not inside subscript cluster; (?![\u17b6-\u17d3\u17dd]) ensures
+    # we do not mutate roots followed by Khmer dependent vowels, diacritics, or coeng subscripts.
+    particle_rules = [
+        (r'(?<!\u17d2)(?:តើស៎|តើស៍|តើស)(?![\u17b6-\u17d3\u17dd])', 'តើ'),
+        (r'(?<!\u17d2)(?:តាស៎|តាស៍|តាស)(?![\u17b6-\u17d3\u17dd])', 'តាស់'),
+        (r'(?<!\u17d2)(?:ណាស៎|ណាស)(?![\u17b6-\u17d3\u17dd])', 'ណាស់'),
+        (r'(?<!\u17d2)(?:ហ្ហេស៎|ហ្ហេស៍|ហ្ហេស|ហ្ហេ៎|អ្ហេស៎|អ្ហេស)(?![\u17b6-\u17d3\u17dd])', 'អ្ហេ៎'),
+        (r'(?<!\u17d2)(?:ហ្ហាស៎|ហ្ហាស៍|ហ្ហាស|ហ្ហា៎|ហាស៎|ហាស៍|ហាស)(?![\u17b6-\u17d3\u17dd])', 'ហា៎'),
+        # Prevent bare "តោះ!" mid-sentence from crashing Edge-TTS or clipping into "ថោះ"
+        (r'(?<!\u17d2)តោះ[!]+(?=\s*[\u1780-\u17ff])', 'តោះ, '),
+    ]
+    for pat, rep in particle_rules:
+        t = re.sub(pat, rep, t)
+
+    # 2. Transliterate common English acronyms & drama proper nouns to pure phonetic Khmer
+    latin_rules = [
+        (r'\bVIP\b', ' វីអាយភី '),
+        (r'\bCEO\b', ' ស៊ីអ៊ីអូ '),
+        (r'\b(?:OK|Okay)\b', ' អូខេ '),
+        (r'\bDNA\b', ' ឌីអិនអេ '),
+        (r'\bGPS\b', ' ជីភីអេស '),
+        (r'\bCCTV\b', ' ស៊ីស៊ីធីវី '),
+        (r'\bICU\b', ' អាយស៊ីយូ '),
+        (r'\bATM\b', ' អេធីអឹម '),
+        (r'\bSMS\b', ' សារ '),
+        (r'\bMC\b', ' អឹមស៊ី '),
+        (r'\bDJ\b', ' ឌីជេ '),
+        (r'\bZhenfusi\b', ' ហ្សេនហ៊្វូស៊ី '),
+        (r'\bZhenfu\b', ' ហ្សេនហ៊្វូ '),
+    ]
+    for pat, rep in latin_rules:
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
+
+    # 3. Expand currency, percentages, and raw Khmer/Arabic digits into spaced spoken Khmer words
+    t = re.sub(
+        r'\$\s*([0-9០-៩]+(?:,[0-9០-៩]{3})*)',
+        lambda m: f" {_digits_to_khmer_words(m.group(1).replace(',', ''))} ដុល្លារ ",
+        t,
+    )
+    t = re.sub(
+        r'([0-9០-៩]+(?:,[0-9០-៩]{3})*)\s*%',
+        lambda m: f" {_digits_to_khmer_words(m.group(1).replace(',', ''))} ភាគរយ ",
+        t,
+    )
+    t = re.sub(
+        r'([0-9០-៩]+(?:,[0-9០-៩]{3})*)',
+        lambda m: f" {_digits_to_khmer_words(m.group(1).replace(',', ''))} ",
+        t,
+    )
+
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+
 def clean_khmer_tts_text(text: str, target_voice: str = "km-KH-PisethNeural") -> str:
     """
     Sanitizes Khmer text for Microsoft Azure Edge-TTS:
     1. Removes foreign Chinese, Thai, or stray non-Khmer characters (e.g. Tagbanwa).
-    2. Strips leading and trailing dots, ellipses (... or …), dashes, tildes (~, _, -) that crash Azure Khmer G2P.
-    3. Normalizes repeated dots or ellipses inside text.
-    4. Strips bracketed annotations.
+    2. Strips bracketed annotations and collapses punctuation crashes.
+    3. Normalizes colloquial `-ស` spellings, acronyms, and digits into phonetic Khmer.
+    4. Strips leading and trailing dots, ellipses (... or …), dashes, tildes (~, _, -) that crash Azure Khmer G2P.
     5. Fallbacks safely to polite affirmation if text becomes empty.
     """
     clean = text.strip()
     clean = re.sub(r'[\u4e00-\u9fff\u0e00-\u0e7f\u1700-\u177f\x00-\x1f\x7f-\x9f]', '', clean).strip()
-    clean = re.sub(r'[^\u1780-\u17ffa-zA-Z0-9\s\.\,\!\?\:\;\-\(\)\"\'…។៕ៗ]+', '', clean).strip()
     clean = re.sub(r'[\(\[\{（【][^\)\]\}）】]*[\)\]\}）】]', '', clean).strip()
+    clean = normalize_khmer_pronunciation(clean)
+    clean = re.sub(r'[^\u1780-\u17ffa-zA-Z0-9\s\.\,\!\?\:\;\-\(\)\"\'…។៕ៗ]+', '', clean).strip()
     clean = re.sub(r'[\.\…\~—\-_]+$', '', clean).strip()
     clean = re.sub(r'^[\.\…\~—\-_]+', '', clean).strip()
     clean = re.sub(r'[\.\…]{2,}', ' ', clean).strip()
